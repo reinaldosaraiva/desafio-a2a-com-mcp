@@ -4,3 +4,6 @@ __pycache__/
 node_modules/
 dist/
 *.log
+.humanlayer/
+.pytest_cache/
+.ruff_cache/

@@ -165,7 +165,7 @@ No stderr do servidor MCP, cada request sai em uma linha:
 Última execução, com os dois processos recém-iniciados a partir de um clone limpo, seguindo os comandos acima:
 
 ```text
-trace-id desta execucao: 5102828a765b082b747b215faf928220
+trace-id desta execucao: 43502e70092416409aad2b97efa2a0f4
 procure esse valor no stderr do servidor MCP para conferir a propagacao do traceparent.
 
 PASS 01 tools/list traz as tres tools

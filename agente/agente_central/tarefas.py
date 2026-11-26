@@ -28,6 +28,7 @@ COMPLETED = "TASK_STATE_COMPLETED"
 FAILED = "TASK_STATE_FAILED"
 CANCELED = "TASK_STATE_CANCELED"
 TERMINAIS = frozenset({COMPLETED, FAILED, CANCELED})
+LIMITE_DE_TAREFAS = 10_000
 
 URI_DA_POLITICA = "politica://uso"
 CAMPOS_DA_RESERVA = ("reserva", "sala", "inicio", "fim", "responsavel")
@@ -69,6 +70,13 @@ class OperacaoNaoSuportada(ErroDaTarefa):
         )
 
 
+class AgenteSemEspaco(ErroDaTarefa):
+    def __init__(self, limite: int) -> None:
+        super().__init__(
+            f"Agente no limite de {limite} Tasks em andamento; tente de novo depois", motivo="RESOURCE_EXHAUSTED"
+        )
+
+
 class ParametrosInvalidos(ErroDaTarefa):
     def __init__(self, mensagem: str, **detalhes: str) -> None:
         super().__init__(mensagem, codigo=-32602, motivo="INVALID_PARAMS", **detalhes)
@@ -105,6 +113,8 @@ class Tarefa:
     artifacts: list[dict] = field(default_factory=list)
     pausa: Pausa | None = None
     trava: anyio.Lock = field(default_factory=anyio.Lock)
+    em_uso: int = 0
+    """Mensagens aceitas e ainda não processadas; marcado antes de qualquer espera."""
 
     def mudar(self, estado: str, texto: str | None = None) -> None:
         """Transita de estado. Com texto, grava a mensagem do agente no status e no histórico."""
@@ -156,10 +166,21 @@ class Agente:
 
     ferramenta = "reservar_sala"
 
-    def __init__(self, mcp: PortaMcp, *, segundo_plano: anyio.abc.TaskGroup | None = None) -> None:
+    def __init__(
+        self,
+        mcp: PortaMcp,
+        *,
+        segundo_plano: anyio.abc.TaskGroup | None = None,
+        limite_de_tarefas: int = LIMITE_DE_TAREFAS,
+    ) -> None:
         self._mcp = mcp
         self._segundo_plano = segundo_plano
+        if limite_de_tarefas < 1:
+            raise ValueError("limite_de_tarefas precisa ser positivo")
+        self._limite_de_tarefas = limite_de_tarefas
         self._tarefas: dict[str, Tarefa] = {}
+        self._terminais: dict[str, None] = {}
+        """Ids das Tasks terminais, na ordem em que terminaram."""
         self._catalogo: dict[str, dict] | None = None
 
     async def enviar_mensagem(
@@ -182,6 +203,7 @@ class Agente:
         else:
             tarefa = self._abrir_tarefa(mensagem)
         guardada = _mensagem_do_cliente(mensagem)
+        tarefa.em_uso += 1
         if retornar_imediatamente and self._segundo_plano is not None:
             self._segundo_plano.start_soon(self._atender_em_segundo_plano, tarefa, guardada, texto, rastreio)
         else:
@@ -199,9 +221,29 @@ class Agente:
             raise TarefaNaoEncontrada(id) from None
 
     def _abrir_tarefa(self, mensagem: dict) -> Tarefa:
+        self._abrir_espaco()
         tarefa = Tarefa(_id("task"), mensagem.get("contextId") or _id("ctx"))
         self._tarefas[tarefa.id] = tarefa
         return tarefa
+
+    def _abrir_espaco(self) -> None:
+        """No limite, esquece a Task que terminou há mais tempo ou, sem nenhuma, a pausada criada há mais tempo.
+
+        Uma Task com mensagem aceita e ainda não processada nunca sai: se só
+        houver delas, a nova é recusada.
+        """
+        while len(self._tarefas) >= self._limite_de_tarefas:
+            if self._terminais:
+                esquecida = next(iter(self._terminais))
+                del self._terminais[esquecida]
+            else:
+                pausada = next(
+                    (t for t in self._tarefas.values() if t.estado == INPUT_REQUIRED and t.em_uso == 0), None
+                )
+                if pausada is None:
+                    raise AgenteSemEspaco(self._limite_de_tarefas)
+                esquecida = pausada.id
+            del self._tarefas[esquecida]
 
     async def _atender_em_segundo_plano(self, tarefa: Tarefa, mensagem: dict, texto: str, rastreio) -> None:
         """Processa sem quem chamou esperar; um erro aqui não tem quem o receba."""
@@ -212,6 +254,14 @@ class Agente:
 
     async def _atender(self, tarefa: Tarefa, mensagem: dict, texto: str, rastreio) -> None:
         """Processa uma mensagem, uma de cada vez por Task."""
+        try:
+            await self._atender_com_a_trava(tarefa, mensagem, texto, rastreio)
+        finally:
+            tarefa.em_uso -= 1
+            if tarefa.estado in TERMINAIS and tarefa.id in self._tarefas:
+                self._terminais[tarefa.id] = None
+
+    async def _atender_com_a_trava(self, tarefa: Tarefa, mensagem: dict, texto: str, rastreio) -> None:
         async with tarefa.trava:
             if tarefa.estado in TERMINAIS:
                 raise OperacaoNaoSuportada(tarefa)

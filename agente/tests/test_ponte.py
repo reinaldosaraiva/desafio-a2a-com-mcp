@@ -31,6 +31,7 @@ from agente_central.tarefas import (
     SUBMITTED,
     WORKING,
     Agente,
+    AgenteSemEspaco,
     ConteudoNaoSuportado,
     OperacaoNaoSuportada,
     ParametrosInvalidos,
@@ -440,3 +441,73 @@ async def test_mensagem_com_task_id_e_contexto_guarda_so_esses_campos() -> None:
     bruta = {**mensagem("escolha=recusar", pausada["id"], pausada["contextId"]), "metadata": {"junk": "x"}}
     tarefa = await agente.enviar_mensagem(bruta)
     assert set(tarefa["history"][2]) == {"messageId", "role", "parts", "taskId", "contextId"}
+
+
+async def test_no_limite_a_task_terminal_mais_antiga_da_lugar_a_nova() -> None:
+    agente = Agente(McpFalso(reserva_feita(), reserva_feita(), reserva_feita()), limite_de_tarefas=2)
+    primeira = await agente.enviar_mensagem(mensagem(PEDIDO))
+    segunda = await agente.enviar_mensagem(mensagem(PEDIDO))
+    terceira = await agente.enviar_mensagem(mensagem(PEDIDO))
+    with pytest.raises(TarefaNaoEncontrada):
+        agente.obter_tarefa(primeira["id"])
+    assert estado(agente.obter_tarefa(segunda["id"])) == COMPLETED
+    assert estado(agente.obter_tarefa(terceira["id"])) == COMPLETED
+
+
+async def test_no_limite_a_task_pausada_sobrevive_a_terminal_mais_nova() -> None:
+    mcp = McpFalso(
+        pedindo_escolha(["sala-fusca", "sala-mirante"], "v1.a"), reserva_feita(), reserva_feita(), reserva_feita()
+    )
+    agente = Agente(mcp, limite_de_tarefas=2)
+    pausada = await agente.enviar_mensagem(mensagem(PEDIDO))
+    concluida = await agente.enviar_mensagem(mensagem(PEDIDO))
+    await agente.enviar_mensagem(mensagem(PEDIDO))
+    with pytest.raises(TarefaNaoEncontrada):
+        agente.obter_tarefa(concluida["id"])
+    retomada = await agente.enviar_mensagem(mensagem("escolha=sala-fusca", pausada["id"]))
+    assert estado(retomada) == COMPLETED
+    assert mcp.chamadas_de_tool()[-1][5] == "v1.a"
+
+
+async def test_no_limite_so_com_pausadas_sai_a_pausada_mais_antiga() -> None:
+    mcp = McpFalso(*(pedindo_escolha(["sala-fusca", "sala-mirante"], f"v1.{n}") for n in range(3)), reserva_feita())
+    agente = Agente(mcp, limite_de_tarefas=2)
+    antiga = await agente.enviar_mensagem(mensagem(PEDIDO))
+    media = await agente.enviar_mensagem(mensagem(PEDIDO))
+    await agente.enviar_mensagem(mensagem(PEDIDO))
+    with pytest.raises(TarefaNaoEncontrada):
+        agente.obter_tarefa(antiga["id"])
+    assert estado(await agente.enviar_mensagem(mensagem("escolha=sala-mirante", media["id"]))) == COMPLETED
+    assert mcp.chamadas_de_tool()[-1][5] == "v1.1"
+
+
+async def test_no_limite_retomada_agendada_em_segundo_plano_nao_e_esquecida() -> None:
+    mcp = McpFalso(pedindo_escolha(["sala-fusca", "sala-mirante"], "v1.a"), reserva_feita())
+    async with anyio.create_task_group() as segundo_plano:
+        agente = Agente(mcp, segundo_plano=segundo_plano, limite_de_tarefas=1)
+        pausada = await agente.enviar_mensagem(mensagem(PEDIDO))
+        await agente.enviar_mensagem(mensagem("escolha=sala-fusca", pausada["id"]), retornar_imediatamente=True)
+        with pytest.raises(AgenteSemEspaco) as recusa:
+            await agente.enviar_mensagem(mensagem(PEDIDO))
+    assert recusa.value.motivo == "RESOURCE_EXHAUSTED"
+    assert estado(agente.obter_tarefa(pausada["id"])) == COMPLETED
+
+
+async def test_no_limite_sai_a_task_que_terminou_ha_mais_tempo_e_nao_a_criada_ha_mais_tempo() -> None:
+    mcp = McpFalso(pedindo_escolha(["sala-fusca", "sala-mirante"], "v1.p"), *(reserva_feita() for _ in range(4)))
+    agente = Agente(mcp, limite_de_tarefas=3)
+    pausada = await agente.enviar_mensagem(mensagem(PEDIDO))
+    primeira = await agente.enviar_mensagem(mensagem(PEDIDO))
+    segunda = await agente.enviar_mensagem(mensagem(PEDIDO))
+    await agente.enviar_mensagem(mensagem("escolha=sala-fusca", pausada["id"]))
+    await agente.enviar_mensagem(mensagem(PEDIDO))
+    with pytest.raises(TarefaNaoEncontrada):
+        agente.obter_tarefa(primeira["id"])
+    assert estado(agente.obter_tarefa(segunda["id"])) == COMPLETED
+    assert estado(agente.obter_tarefa(pausada["id"])) == COMPLETED
+
+
+@pytest.mark.parametrize("limite", [0, -1])
+def test_limite_de_tarefas_precisa_ser_positivo(limite: int) -> None:
+    with pytest.raises(ValueError):
+        Agente(McpFalso(), limite_de_tarefas=limite)

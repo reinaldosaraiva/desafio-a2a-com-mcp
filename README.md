@@ -106,7 +106,7 @@ No outro lado da ponte, `servidor-mcp/servidor_mcp/servidor.py`: o resolver `esc
 
 **Quem pode chamar o agente.** Escutando em loopback, o `/a2a` só aceita `Host` de loopback (senão `421`), `Origin` de loopback quando o header vem (senão `403`) e `Content-Type: application/json` (senão `415`). É o mesmo tratamento que o SDK dá ao servidor MCP: uma página de outro site não consegue fazer o agente reservar. O Agent Card continua público.
 
-**Limites conhecidos.** O agente guarda todas as Tasks em memória, sem limite: em uso prolongado o processo cresce até ser reiniciado. Corpos acima de 1 MiB no `/a2a` e de 4 MiB no `/mcp` são recusados com `413`.
+**Limites conhecidos.** O agente guarda no máximo 10 mil Tasks em memória. No limite, uma Task nova faz o agente esquecer a Task que terminou há mais tempo; se não houver nenhuma terminal, esquece a pausada criada há mais tempo. Depois disso, `GetTask` e `SendMessage` com o id dela respondem `-32001` (Task não encontrada). Uma Task com mensagem aceita e ainda em processamento nunca é esquecida: se só houver delas, o `SendMessage` novo é recusado com `-32603` e o motivo `RESOURCE_EXHAUSTED`. O histórico de cada Task não tem teto: uma Task pausada que recebe escolhas inválidas sem parar continua crescendo. Corpos acima de 1 MiB no `/a2a` e de 4 MiB no `/mcp` são recusados com `413`.
 
 **Onde os SDKs divergem do enunciado, e o que foi aceito.** Com uma alternativa só, o schema da elicitation sai com `const`; com duas ou mais, com `enum`. Erros de execução saem com o prefixo `Error executing tool <nome>:` antes da mensagem. A chave do `inputRequests` é `servidor_mcp.servidor:criar_servidor.<locals>.escolher_sala`, atribuída pelo SDK.
 

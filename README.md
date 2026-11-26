@@ -90,7 +90,13 @@ No outro lado da ponte, `servidor-mcp/servidor_mcp/servidor.py`: o resolver `esc
 
 **Nada do pedido fica na memória do servidor.** O `requestState` carrega o progresso da elicitation; os argumentos originais viajam no retry e são amarrados pelo digest. Um retry apresentado depois de o servidor ser reiniciado funciona, desde que a chave seja a mesma.
 
-**A resposta do cliente sempre vale.** O servidor recalcula as alternativas a cada retry. Se a pergunta mudou (outras alternativas), ele descarta a resposta e pergunta de novo, e a Task volta a ficar em `TASK_STATE_INPUT_REQUIRED`. Se o conflito sumiu, por exemplo porque um restart apagou uma reserva feita em memória, a resposta do cliente continua decidindo: `escolha=recusar` não reserva nada e `escolha=<sala>` reserva a sala escolhida.
+**Uma resposta ainda válida segue valendo.** O servidor recalcula o conflito e as alternativas a cada retry, e o resolver `escolher_sala` é o único ponto que decide em qual sala reservar. Ele só considera a resposta do cliente num retry com `requestState` (que o SDK verifica antes de a tool rodar), sob a chave da pergunta e no formato de resposta de elicitation. Por padrão o SDK descartaria a resposta sempre que a pergunta recalculada mudasse, como depois de um restart que apaga reservas feitas em memória e muda as alternativas; aqui ela segue valendo enquanto for válida:
+
+- a recusa (`decline` ou `cancel`) termina sem reservar;
+- uma sala livre, com capacidade igual ou maior que a pedida, é reservada, mesmo que não esteja entre as três alternativas oferecidas;
+- se o conflito sumiu, a sala pedida também vale; uma sala ocupada ou com capacidade menor recebe o erro `Escolha fora das alternativas`, e uma resposta sem a sala, sob outra chave ou em outro formato recebe `Resposta de escolha sem a sala` ou `Resposta de escolha invalida`, sem reservar.
+
+Com o conflito ainda presente, qualquer outra resposta (sala ocupada, sem a sala, sob outra chave ou em outro formato) faz o servidor perguntar de novo se a pergunta mudou, e a Task volta a ficar em `TASK_STATE_INPUT_REQUIRED`; com a mesma pergunta, o SDK responde com erro de tool, exceto para a chave errada, que sempre pergunta de novo. O mesmo `requestState` pode ser reapresentado até expirar: ele não tem uso único, porque isso exigiria guardar estado no servidor. A trava contra escolhas indevidas é o filtro das salas válidas.
 
 **Estado das Tasks.** Em memória, no processo do agente: um dicionário de id para `Tarefa`, com histórico, artifact e a `Pausa` (alternativas, chave e `requestState`). Cada Task tem sua própria trava, então duas Tasks pausadas ao mesmo tempo não misturam nada. As reservas também vivem em memória, no servidor. Nada sobrevive a um restart, e não precisa. O `requestState` nunca aparece no card, no artifact nem em mensagem nenhuma devolvida ao cliente A2A.
 

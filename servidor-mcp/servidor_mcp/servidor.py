@@ -19,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ElicitResult
 from pydantic import BaseModel, Field, create_model
 
-from servidor_mcp.regras import Agenda, RegraViolada, Reserva, ler_intervalo
+from servidor_mcp.regras import MAXIMO_ALTERNATIVAS, Agenda, RegraViolada, Reserva, ler_intervalo
 
 NOME = "central-de-salas"
 VERSAO = "1.0.0"
@@ -145,15 +145,37 @@ def criar_servidor(agenda: Agenda, politica: str, chave_do_request_state: str) -
             ],
         )
 
-    def escolher_sala(sala: str, inicio: str, fim: str) -> EscolhaDeSala | Elicit:
-        """Resolver da reserva: sem conflito resolve sozinho; com conflito pergunta ao cliente."""
+    def escolher_sala(sala: str, inicio: str, fim: str, ctx: Context) -> EscolhaDeSala | Elicit:
+        """Resolver da reserva e único ponto que decide em qual sala reservar.
+
+        Sem conflito e sem resposta, a sala pedida. Com conflito, pergunta ao
+        cliente. Num retry, uma resposta que continua válida segue valendo,
+        mesmo que a pergunta recalculada tenha mudado (o SDK a descartaria):
+        uma sala ainda livre e compatível, ou a recusa, que o corpo da tool lê.
+        """
         pedida, intervalo, conflitos = _sem_violacao(agenda.consultar, sala, inicio, fim)
-        if not conflitos:
+        resposta = _resposta_do_cliente(ctx, chave_da_escolha)
+        if resposta is not None and resposta.action != "accept":
             return EscolhaDeSala(sala=pedida.id)
-        alternativas = agenda.alternativas(pedida, intervalo)
-        if not alternativas:
+        compativeis = [outra.id for outra in agenda.alternativas(pedida, intervalo, limite=None)]
+        escolhida = (resposta.content or {}).get("sala") if resposta is not None else None
+        if not conflitos:
+            if resposta is None and ctx.request_state is not None and ctx.input_responses:
+                raise ToolError("Resposta de escolha invalida")
+            if resposta is None:
+                return EscolhaDeSala(sala=pedida.id)
+            if escolhida is None:
+                raise ToolError("Resposta de escolha sem a sala")
+            if escolhida != pedida.id and escolhida not in compativeis:
+                raise ToolError("Escolha fora das alternativas")
+            return EscolhaDeSala(sala=escolhida)
+        if not compativeis:
             raise ToolError("Sem alternativas disponiveis no intervalo")
-        return Elicit(MENSAGEM_DE_ESCOLHA, schema_de_escolha([outra.id for outra in alternativas]))
+        if escolhida in compativeis:
+            return EscolhaDeSala(sala=escolhida)
+        return Elicit(MENSAGEM_DE_ESCOLHA, schema_de_escolha(compativeis[:MAXIMO_ALTERNATIVAS]))
+
+    chave_da_escolha = f"{escolher_sala.__module__}:{escolher_sala.__qualname__}"
 
     @mcp.tool(
         name="reservar_sala",
@@ -167,13 +189,16 @@ def criar_servidor(agenda: Agenda, politica: str, chave_do_request_state: str) -
         escolha: Annotated[ElicitationResult[EscolhaDeSala], Resolve(escolher_sala)],
         ctx: Context,
     ) -> ReservaOut:
-        """Reserva na sala que o cliente escolheu, ou não reserva nada se ele recusou."""
-        resposta = _resposta_do_cliente(ctx)
+        """Reserva na sala que o resolver decidiu, ou não reserva nada se o cliente recusou.
+
+        A ação vem da resposta do cliente quando há uma: numa recusa o resolver
+        devolve a sala pedida só para preencher `escolha`, e ela não é reservada.
+        """
+        resposta = _resposta_do_cliente(ctx, chave_da_escolha)
         acao = escolha.action if resposta is None else resposta.action
         if acao != "accept":
             return ReservaOut(reservado=False, motivo="recusado" if acao == "decline" else "cancelado")
-        escolhida = _sala_da_resposta(resposta) if resposta is not None else escolha.data.sala
-        reserva = _sem_violacao(agenda.reservar, escolhida, ler_intervalo(inicio, fim), responsavel)
+        reserva = _sem_violacao(agenda.reservar, escolha.data.sala, ler_intervalo(inicio, fim), responsavel)
         return _reserva_out(reserva, politica_vigente)
 
     @mcp.resource(
@@ -188,23 +213,20 @@ def criar_servidor(agenda: Agenda, politica: str, chave_do_request_state: str) -
     return mcp
 
 
-def _resposta_do_cliente(ctx: Context) -> ElicitResult | None:
-    """A resposta que o cliente deu nesta rodada à única elicitation da tool.
+def _resposta_do_cliente(ctx: Context, chave: str) -> ElicitResult | None:
+    """A resposta que o cliente deu, nesta rodada, à elicitation da escolha de sala.
 
+    Só vale num retry com `requestState`, que o SDK já verificou antes de a tool
+    rodar, sob a chave da pergunta e no formato de uma resposta de elicitation.
     Ela vale mesmo quando o servidor, ao recalcular, já não precisa perguntar:
     se o conflito sumiu entre a pausa e o retry (um restart apaga as reservas
     feitas em memória), quem ainda decide é o que o cliente respondeu. Sem
     isso, um `escolha=recusar` reservaria a sala pedida.
     """
-    respostas = ctx.input_responses or {}
-    return next(iter(respostas.values())) if respostas else None
-
-
-def _sala_da_resposta(resposta: ElicitResult) -> str:
-    sala = (resposta.content or {}).get("sala")
-    if not isinstance(sala, str):
-        raise ToolError("Resposta de escolha sem a sala")
-    return sala
+    if ctx.request_state is None:
+        return None
+    resposta = (ctx.input_responses or {}).get(chave)
+    return resposta if isinstance(resposta, ElicitResult) else None
 
 
 def _reserva_out(reserva: Reserva, politica: str) -> ReservaOut:

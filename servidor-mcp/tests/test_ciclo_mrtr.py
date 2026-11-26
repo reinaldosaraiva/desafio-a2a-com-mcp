@@ -411,3 +411,135 @@ def test_sem_a_chave_o_servidor_nao_sobe(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("REQUEST_STATE_SECRET", raising=False)
     with pytest.raises(SystemExit, match="python3 -c"):
         entrada.chave_do_request_state()
+
+
+def test_resposta_ainda_valida_conclui_mesmo_se_o_restart_mudou_as_alternativas() -> None:
+    # A ordem do fluxo do avaliador: a Mirante reservada antes deixa só a Fusca; o restart a libera de novo.
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-mirante", h("14:00"), h("15:00"))
+        chave, pedido, estado = pausa_de(reservar(primeiro, "sala-garagem", h("14:00"), h("15:00"))[1])
+        assert pedido["params"]["requestedSchema"]["properties"]["sala"]["const"] == "sala-fusca"
+    with servidor() as segundo:
+        aceita = {"action": "accept", "content": {"sala": "sala-fusca"}}
+        _, concluida = retomar(segundo, "sala-garagem", h("14:00"), h("15:00"), chave, aceita, estado)
+        resultado = concluida["result"]
+        assert resultado["resultType"] == "complete" and resultado["isError"] is False
+        assert resultado["structuredContent"]["sala"] == "sala-fusca"
+
+
+def test_recusa_conclui_mesmo_se_o_restart_mudou_as_alternativas() -> None:
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-mirante", h("14:00"), h("15:00"))
+        chave, _, estado = pausa_de(reservar(primeiro, "sala-garagem", h("14:00"), h("15:00"))[1])
+    with servidor() as segundo:
+        _, recusada = retomar(segundo, "sala-garagem", h("14:00"), h("15:00"), chave, {"action": "decline"}, estado)
+        resultado = recusada["result"]
+        assert resultado["resultType"] == "complete" and resultado["isError"] is False
+        assert resultado["structuredContent"]["reservado"] is False
+
+
+def test_escolha_que_deixou_de_ser_alternativa_pergunta_de_novo() -> None:
+    with servidor() as primeiro:
+        chave, _, estado = pausa_de(reservar(primeiro, "sala-garagem", h("14:00"), h("15:00"))[1])
+    with servidor() as segundo:
+        reservar(segundo, "sala-fusca", h("14:00"), h("15:00"))
+        aceita = {"action": "accept", "content": {"sala": "sala-fusca"}}
+        _, de_novo = retomar(segundo, "sala-garagem", h("14:00"), h("15:00"), chave, aceita, estado)
+        _, pedido, _ = pausa_de(de_novo)
+        assert pedido["params"]["requestedSchema"]["properties"]["sala"]["const"] == "sala-mirante"
+
+
+def test_resposta_sem_request_state_nao_pula_a_pergunta() -> None:
+    with servidor() as client:
+        chave, _, _ = pausa_de(reservar(client, "sala-garagem", h("14:00"), h("15:00"))[1])
+        params = {
+            "name": "reservar_sala",
+            "arguments": {"sala": "sala-garagem", "inicio": h("14:00"), "fim": h("15:00"), "responsavel": "Validador"},
+            "inputResponses": {chave: {"action": "accept", "content": {"sala": "sala-fusca"}}},
+        }
+        _, corpo = mcp(client, "tools/call", params, "reservar_sala")
+        assert corpo["result"]["resultType"] == "input_required"
+
+
+def _pausa_com_a_mirante_ocupada() -> tuple[str, str]:
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-mirante", h("14:00"), h("15:00"))
+        chave, _, estado = pausa_de(reservar(primeiro, "sala-garagem", h("14:00"), h("15:00"))[1])
+    return chave, estado
+
+
+def test_cancelamento_conclui_mesmo_se_o_restart_mudou_as_alternativas() -> None:
+    chave, estado = _pausa_com_a_mirante_ocupada()
+    with servidor() as segundo:
+        _, cancelada = retomar(segundo, "sala-garagem", h("14:00"), h("15:00"), chave, {"action": "cancel"}, estado)
+    assert cancelada["result"]["structuredContent"]["reservado"] is False
+    assert cancelada["result"]["structuredContent"]["motivo"] == "cancelado"
+
+
+@pytest.mark.parametrize(
+    "respostas",
+    [
+        {"chave-inventada": {"action": "accept", "content": {"sala": "sala-fusca"}}},
+        {"__CHAVE__": {"roots": []}},
+        {"__CHAVE__": {"action": "accept"}},
+    ],
+)
+def test_resposta_fora_da_chave_ou_do_formato_pergunta_de_novo_depois_do_restart(respostas: dict) -> None:
+    chave, estado = _pausa_com_a_mirante_ocupada()
+    respostas = {(chave if k == "__CHAVE__" else k): v for k, v in respostas.items()}
+    params = {
+        "name": "reservar_sala",
+        "arguments": {"sala": "sala-garagem", "inicio": h("14:00"), "fim": h("15:00"), "responsavel": "Validador"},
+        "inputResponses": respostas,
+        "requestState": estado,
+    }
+    with servidor() as segundo:
+        _, corpo = mcp(segundo, "tools/call", params, "reservar_sala")
+    assert corpo["result"]["resultType"] == "input_required"
+
+
+def test_sala_nunca_oferecida_nao_e_reservada_quando_o_conflito_some() -> None:
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-fusca", h("10:00"), h("11:00"), "Ocupante")
+        chave, _, estado = pausa_de(reservar(primeiro, "sala-fusca", h("10:00"), h("11:00"))[1])
+    with servidor() as segundo:
+        aceita = {"action": "accept", "content": {"sala": "sala-aquario"}}
+        _, recusada = retomar(segundo, "sala-fusca", h("10:00"), h("11:00"), chave, aceita, estado)
+        resultado = recusada["result"]
+        assert resultado["isError"] is True
+        assert "Escolha fora das alternativas" in texto(resultado)
+        _, livre = reservar(segundo, "sala-aquario", h("10:00"), h("11:00"))
+        assert livre["result"]["structuredContent"]["reservado"] is True
+
+
+def test_sala_oferecida_e_ainda_livre_vale_mesmo_fora_das_tres_primeiras_depois_do_restart() -> None:
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-aquario", h("10:00"), h("11:00"), "Ocupante")
+        reservar(primeiro, "sala-porao", h("10:00"), h("11:00"), "Ocupante")
+        chave, pedido, estado = pausa_de(reservar(primeiro, "sala-aquario", h("10:00"), h("11:00"))[1])
+        oferecidas = pedido["params"]["requestedSchema"]["properties"]["sala"]["enum"]
+        assert oferecidas == ["sala-fusca", "sala-garagem", "sala-mirante"]
+    with servidor() as segundo:
+        aceita = {"action": "accept", "content": {"sala": "sala-mirante"}}
+        _, concluida = retomar(segundo, "sala-aquario", h("10:00"), h("11:00"), chave, aceita, estado)
+    assert concluida["result"]["structuredContent"]["sala"] == "sala-mirante"
+
+
+def test_a_chave_publicada_na_pausa_e_a_que_o_servidor_le_no_retry() -> None:
+    with servidor() as client:
+        chave, _, _ = pausa_de(reservar(client, "sala-garagem", h("14:00"), h("15:00"))[1])
+    assert chave == f"{criar_servidor.__module__}:{criar_servidor.__qualname__}.<locals>.escolher_sala"
+
+
+def test_sem_conflito_resposta_sob_outra_chave_e_erro_e_nao_reserva() -> None:
+    with servidor() as primeiro:
+        reservar(primeiro, "sala-fusca", h("10:00"), h("11:00"), "Ocupante")
+        _, _, estado = pausa_de(reservar(primeiro, "sala-fusca", h("10:00"), h("11:00"))[1])
+    with servidor() as segundo:
+        _, invalida = retomar(
+            segundo, "sala-fusca", h("10:00"), h("11:00"), "chave-inventada", {"action": "decline"}, estado
+        )
+        assert invalida["result"]["isError"] is True
+        assert "Resposta de escolha invalida" in texto(invalida["result"])
+        _, livre = reservar(segundo, "sala-fusca", h("10:00"), h("11:00"))
+        assert livre["result"]["structuredContent"]["reservado"] is True

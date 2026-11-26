@@ -159,3 +159,13 @@ def test_dados_carregados_do_starter(agenda: Agenda) -> None:
 def test_data_no_limite_do_calendario_nao_derruba_a_tool(agenda: Agenda) -> None:
     with pytest.raises(RegraViolada, match="Data invalida: 9999-12-31T23:59:59-05:00"):
         agenda.consultar("sala-aquario", "9999-12-31T23:59:59-05:00", "9999-12-31T23:59:59.999999-05:00")
+
+
+def test_alternativas_sem_limite_trazem_todas_as_salas_livres(agenda: Agenda) -> None:
+    pedida, intervalo, _ = agenda.consultar("sala-aquario", h("10:00"), h("11:00"))
+    assert [sala.id for sala in agenda.alternativas(pedida, intervalo, limite=None)] == [
+        "sala-porao",
+        "sala-fusca",
+        "sala-garagem",
+        "sala-mirante",
+    ]

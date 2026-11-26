@@ -147,8 +147,8 @@ class Agenda:
             reserva for reserva in self._reservas if reserva.sala == sala and sobrepoe(reserva.intervalo, intervalo)
         ]
 
-    def alternativas(self, pedida: Sala, intervalo: Intervalo) -> list[Sala]:
-        """Salas livres no intervalo, com capacidade igual ou maior, até três.
+    def alternativas(self, pedida: Sala, intervalo: Intervalo, limite: int | None = MAXIMO_ALTERNATIVAS) -> list[Sala]:
+        """Salas livres no intervalo, com capacidade igual ou maior, até `limite` (None traz todas).
 
         Ordenadas por capacidade crescente e, em empate, por id.
         """
@@ -157,7 +157,7 @@ class Agenda:
             for sala in self._salas.values()
             if sala.id != pedida.id and sala.capacidade >= pedida.capacidade and not self.conflitos(sala.id, intervalo)
         ]
-        return sorted(livres, key=lambda sala: (sala.capacidade, sala.id))[:MAXIMO_ALTERNATIVAS]
+        return sorted(livres, key=lambda sala: (sala.capacidade, sala.id))[:limite]
 
     def reservar(self, sala: str, intervalo: Intervalo, responsavel: str) -> Reserva:
         """Cria a reserva, se a sala existir e seguir livre no intervalo."""

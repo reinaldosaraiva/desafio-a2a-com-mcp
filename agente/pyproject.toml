@@ -1,0 +1,35 @@
+[project]
+name = "agente-central-de-salas"
+version = "1.0.0"
+description = "Agente A2A que reserva salas pelas tools de um servidor MCP (desafio A Ponte)."
+requires-python = ">=3.10"
+dependencies = [
+    "anyio==4.16.0",
+    "httpx2==2.14.0",
+    "starlette==1.7.0",
+    "uvicorn==0.54.0",
+]
+
+[project.scripts]
+agente-central-de-salas = "agente_central.__main__:main"
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agente_central"]
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "ruff==0.17.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+anyio_mode = "auto"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
